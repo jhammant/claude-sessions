@@ -1,7 +1,10 @@
 import importlib.machinery
 import importlib.util
+import json
 import os
 from pathlib import Path
+import shutil
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -9,7 +12,12 @@ SCRIPT = Path(__file__).resolve().parents[1] / 'skill/scripts/claude-sessions'
 loader = importlib.machinery.SourceFileLoader('claude_sessions', str(SCRIPT))
 spec = importlib.util.spec_from_loader(loader.name, loader)
 cs = importlib.util.module_from_spec(spec)
-loader.exec_module(cs)
+# never the real snapshots: the module reads both paths once, when it loads
+TMP = Path(tempfile.mkdtemp(prefix='claude-sessions-test-'))
+unittest.addModuleCleanup(shutil.rmtree, TMP, ignore_errors=True)
+with patch.dict(os.environ, {'CLAUDE_SESSIONS_STATE': str(TMP / 'state/session-restore.json'),
+                             'CLAUDE_SESSIONS_HISTORY': str(TMP / 'state/session-restore.d')}):
+    loader.exec_module(cs)
 
 SID = '11111111-1111-4111-8111-111111111111'
 
@@ -52,6 +60,20 @@ class BuildCmdTest(unittest.TestCase):
         row = {'cwd': '/w/api', 'session': SID, 'flags': ['--permission-mode', 'plan']}
         self.assertEqual(cs.build_cmd(row), 'cd /w/api && claude --permission-mode plan --resume ' + SID)
 
+    def test_repeated_flags_are_passed_once(self):
+        row = {'cwd': '/w/api', 'session': SID, 'flags': ['--dangerously-skip-permissions'] * 2}
+        self.assertEqual(cs.build_cmd(row),
+                         'cd /w/api && claude --dangerously-skip-permissions --resume ' + SID)
+
+    def test_dropping_repeats_keeps_values_with_their_flag_and_the_last_one_in_force(self):
+        row = {'cwd': '/w/api', 'session': None,
+               'flags': ['--permission-mode', 'plan', '--permission-mode', 'acceptEdits', '--permission-mode', 'plan']}
+        self.assertEqual(cs.build_cmd(row),
+                         'cd /w/api && claude --permission-mode acceptEdits --permission-mode plan')
+        os.environ['CLAUDE_SESSIONS_CLAUDE_ARGS'] = '--add-dir /a --add-dir /b'
+        self.assertEqual(cs.build_cmd({'cwd': '/w/api', 'session': None}),
+                         'cd /w/api && claude --add-dir /a --add-dir /b')
+
     def test_no_flags_and_no_default_is_unchanged(self):
         self.assertEqual(cs.build_cmd({'cwd': '/w/my api', 'session': SID}),
                          "cd '/w/my api' && claude --resume " + SID)
@@ -77,9 +99,8 @@ class SaveDefaultTest(unittest.TestCase):
         return write.call_args[0][0], load
 
     def test_plain_save_keeps_only_open_windows(self):
-        saved, load = self._save()
+        saved, _ = self._save()
         self.assertEqual([r['session'] for r in saved], [SID])
-        load.assert_not_called()
 
     def test_merge_keeps_earlier_windows(self):
         saved, _ = self._save(merge=True)
@@ -101,7 +122,7 @@ class RestoreClosedTest(unittest.TestCase):
 
     def _dry_run(self, rows, **kw):
         args = type('A', (), dict({'source': None, 'include_archived': False, 'include_closed': False,
-                                   'force': False, 'dry_run': True, 'layout': 'none', 'cols': None}, **kw))()
+                                   'latest': False, 'force': False, 'dry_run': True, 'layout': 'none', 'cols': None}, **kw))()
         with patch.object(cs, 'load', return_value={'saved': [dict(r) for r in rows]}), \
                 patch.object(cs, 'match_sessions', return_value=[]), \
                 patch.object(cs, 'discover', return_value=[]), \
@@ -151,9 +172,6 @@ class SaveTest(unittest.TestCase):
         saved = write.call_args[0][0]
         self.assertEqual(saved[0]['flags'], ['--dangerously-skip-permissions'])
 
-
-if __name__ == '__main__':
-    unittest.main()
 
 
 class Layouts(unittest.TestCase):
@@ -262,3 +280,388 @@ class Displays(unittest.TestCase):
         self.assertEqual(cs.display_rect('lg', self.SCREENS), [2560, 110, 5120, 1550])
         self.assertIsNone(cs.display_rect('3', self.SCREENS))
         self.assertIsNone(cs.display_rect('dell', self.SCREENS))
+
+
+def sid(n):
+    return '%08d-0000-4000-8000-000000000000' % n
+
+
+class Machine(unittest.TestCase):
+    """A pretend Mac: windows open and close, it crashes, the auto-save runs. Snapshots are real files in TMP."""
+
+    def setUp(self):
+        shutil.rmtree(TMP, ignore_errors=True)
+        (TMP / 'live').mkdir(parents=True)
+        self.clock = 1_800_000_000
+        self.open = []          # the numbers of the windows open now
+        self.positions = True   # does the terminal answer when asked where its windows are?
+        self.running = {'login': 1000, 'iTerm2': 1005}
+        self.reopened = []
+        self.refuses = set()    # windows the terminal fails to open
+        self.on_open = lambda n: None
+        for target, name, new in (
+                (cs, 'PROJ', str(TMP / 'projects')),
+                (cs.namer, 'LIVE_DIR', str(TMP / 'live')),
+                (cs, 'discover', lambda: []),
+                (cs, 'match_sessions', lambda _: [self.window(n) for n in self.open]),
+                (cs, 'geometry', self.geometry),
+                (cs, 'terminal_app', lambda: 'iTerm2'),
+                (cs, 'open_window', self.open_window),
+                (cs.time, 'time', lambda: self.clock),
+                (cs.time, 'sleep', self.sleep)):
+            p = patch.object(target, name, new)
+            p.start()
+            self.addCleanup(p.stop)
+        # create=True: so the same cases can be run against a version that has no session mark
+        p = patch.object(cs, 'session_mark', lambda: dict(self.running), create=True)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def window(self, n):
+        f = TMP / 'projects' / ('-w-%d' % n) / (sid(n) + '.jsonl')
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.touch()
+        return {'pid': n, 'tty': '/dev/ttys%03d' % n, 'cwd': '/w/%d' % n, 'cmd': 'claude', 'flags': [],
+                'session': sid(n), 'match': 'resume'}
+
+    def geometry(self):
+        return {'/dev/ttys%03d' % n: {'term': 'iTerm2', 'bounds': [n, n, n + 500, n + 300], 'z': 0}
+                for n in self.open} if self.positions else {}
+
+    def sleep(self, seconds):
+        self.clock += seconds
+
+    def open_window(self, term, command, bounds, tabs=False):
+        n = int(command.split('--resume ')[1][:8])
+        if n in self.refuses:
+            return False, 'timed out'
+        self.open.append(n)
+        self.reopened.append((n, bounds))
+        self.on_open(n)
+        return True, '/dev/ttys%03d' % n
+
+    def run_cli(self, *argv):
+        with patch.object(cs.sys, 'argv', ['claude-sessions', *argv]), patch('builtins.print') as out:
+            cs.main()
+        return '\n'.join(' '.join(str(a) for a in c.args) for c in out.call_args_list)
+
+    def auto_save(self, times=1):
+        for _ in range(times):
+            self.clock += 600
+            self.run_cli('save', '--merge')
+
+    def crash(self, then_open=(), logout=True):
+        self.clock += 60
+        self.running = {'login': self.clock if logout else self.running['login'], 'iTerm2': self.clock + 5}
+        self.open = list(then_open)
+
+    def newest(self):
+        return json.loads(Path(cs.STATE).read_text())
+
+
+class RestoreAfterCrashTest(Machine):
+    """22 Dec 2026: after a logout the first auto-save marked all 18 lost windows closed, so plain restore
+    brought back almost nothing, and the good snapshot was due to be deleted five hours later."""
+    BEFORE = list(range(1, 19))
+
+    def crash_with_18_open(self):
+        self.open = list(self.BEFORE)
+        self.auto_save(2)
+        self.good = Path(cs.HISTDIR) / ('%d.json' % self.newest()['saved_at'])
+        self.crash(then_open=[21, 22, 23, 24])
+
+    def test_dry_run_lists_the_18_and_says_which_snapshot(self):
+        self.crash_with_18_open()
+        self.auto_save(3)
+        printed = self.run_cli('restore', '--dry-run')
+        self.assertIn('would reopen 18 window(s)', printed)
+        for n in self.BEFORE:
+            self.assertIn(sid(n), printed)
+        when = cs.time.strftime('%Y-%m-%d %H:%M', cs.time.localtime(int(self.good.stem)))
+        self.assertIn('using the snapshot from %s, with 18 window(s) open' % when, printed)
+        self.assertIn('before the last crash, logout or restart', printed)
+        self.assertIn('--latest', printed)
+
+    def test_windows_come_back_in_their_places(self):
+        self.crash_with_18_open()
+        self.auto_save()
+        self.run_cli('restore')
+        self.assertEqual(self.reopened, [(n, [n, n, n + 500, n + 300]) for n in self.BEFORE])
+
+    def test_snapshot_outlives_40_more_saves(self):
+        self.crash_with_18_open()
+        self.auto_save(40)
+        self.assertTrue(self.good.exists())
+        self.assertEqual(len(cs.history()), cs.KEEP_HISTORY + 1)
+        self.assertIn('would reopen 18 window(s)', self.run_cli('restore', '--dry-run'))
+
+    def test_second_restore_reopens_nothing_even_after_closing_some_by_hand(self):
+        self.crash_with_18_open()
+        self.auto_save()
+        self.run_cli('restore')
+        self.assertEqual(len(self.reopened), 18)
+        self.assertIn('nothing to reopen', self.run_cli('restore'))
+        self.auto_save()
+        self.open.remove(3)
+        self.auto_save()
+        self.assertIn('nothing to reopen', self.run_cli('restore'))
+        self.assertEqual(len(self.reopened), 18)
+
+    def test_once_used_the_snapshot_is_pruned_like_any_other(self):
+        self.crash_with_18_open()
+        self.auto_save()
+        self.run_cli('restore')
+        self.auto_save(40)
+        self.assertFalse(self.good.exists())
+        self.assertEqual(len(cs.history()), cs.KEEP_HISTORY)
+
+    def test_a_dry_run_does_not_use_it_up(self):
+        self.crash_with_18_open()
+        self.auto_save()
+        self.run_cli('restore', '--dry-run')
+        self.assertIn('would reopen 18 window(s)', self.run_cli('restore', '--dry-run'))
+
+    def test_after_7_days_it_is_let_go(self):
+        self.crash_with_18_open()
+        self.auto_save(31)
+        self.clock += 7 * 86400
+        self.assertIn('nothing to reopen', self.run_cli('restore', '--dry-run'))
+        self.auto_save()
+        self.assertFalse(self.good.exists())
+
+    def test_latest_is_the_old_behaviour(self):
+        self.crash_with_18_open()
+        self.auto_save()
+        printed = self.run_cli('restore', '--latest', '--dry-run')
+        self.assertIn('nothing to reopen', printed)
+        self.assertIn('with 4 window(s) open', printed)
+
+    def test_restore_before_the_first_save_counts_as_using_it(self):
+        self.crash_with_18_open()
+        self.assertNotIn('--latest', self.run_cli('restore'))   # it is the newest one
+        self.assertEqual(len(self.reopened), 18)
+        self.auto_save()
+        self.open.remove(3)
+        self.auto_save()
+        self.assertIn('nothing to reopen', self.run_cli('restore'))
+
+    def test_windows_that_fail_to_open_are_retried_from_the_same_snapshot(self):
+        self.crash_with_18_open()
+        self.auto_save()
+        self.refuses = {5, 6}
+        self.assertIn('FAILED to reopen 2', self.run_cli('restore'))
+        self.auto_save()
+        self.refuses = set()
+        self.run_cli('restore')
+        self.assertEqual([n for n, _ in self.reopened[-2:]], [5, 6])
+
+    def test_auto_save_in_the_middle_of_a_restore(self):
+        self.crash_with_18_open()
+        self.on_open = lambda n: self.auto_save() if n == 9 else None
+        self.run_cli('restore')
+        self.auto_save()
+        self.open.remove(3)
+        self.auto_save()
+        self.assertEqual(sorted(n for n, _ in self.reopened), self.BEFORE)
+        self.assertIn('nothing to reopen', self.run_cli('restore'))
+
+    def test_terminal_app_restart_without_a_logout(self):
+        self.open = [1, 2, 3]
+        self.auto_save()
+        self.crash(then_open=[9], logout=False)
+        self.auto_save()
+        self.assertIn('would reopen 3 window(s)', self.run_cli('restore', '--dry-run'))
+
+    def test_windows_closed_by_hand_stay_closed(self):
+        self.open = [1, 2, 3]
+        self.auto_save()
+        self.open = [1]
+        self.auto_save()
+        self.assertIn('nothing to reopen', self.run_cli('restore', '--dry-run'))
+
+    def test_quitting_the_other_terminal_app_is_not_a_crash(self):
+        self.running['Terminal'] = 2000
+        self.open = [1, 2, 3]
+        self.auto_save()
+        del self.running['Terminal']
+        self.open = [1]
+        self.auto_save()
+        self.assertIn('nothing to reopen', self.run_cli('restore', '--dry-run'))
+
+    def test_snapshots_from_before_the_session_mark_do_not_look_like_a_crash(self):
+        self.open = [1, 2, 3]
+        self.auto_save()
+        doc = self.newest()
+        doc.pop('mark', None)
+        Path(cs.STATE).write_text(json.dumps(doc))
+        self.open = [1]
+        self.auto_save()
+        self.assertIn('nothing to reopen', self.run_cli('restore', '--dry-run'))
+
+    def test_a_second_crash_points_at_the_set_never_restored(self):
+        self.crash_with_18_open()
+        self.auto_save(2)
+        self.crash(then_open=[31])
+        self.auto_save()
+        printed = self.run_cli('restore')
+        self.assertEqual([n for n, _ in self.reopened], [21, 22, 23, 24])
+        self.assertIn('18 window(s)', printed)
+        self.assertIn('claude-sessions restore --source %s' % self.good, printed)
+        # a second plain restore still opens nothing by itself; the command it printed does
+        self.run_cli('restore')
+        self.assertEqual(len(self.reopened), 4)
+        self.run_cli('restore', '--source', str(self.good))
+        self.assertEqual(len(self.reopened), 22)
+        self.assertNotIn('--source', self.run_cli('restore'))
+
+    def test_conversations_archived_since_the_crash_stay_closed(self):
+        self.crash_with_18_open()
+        self.auto_save()
+        self.run_cli('archive', sid(7))
+        printed = self.run_cli('restore', '--dry-run')
+        self.assertIn('would reopen 17 window(s)', printed)
+        self.assertNotIn(sid(7), printed)
+
+    def test_archiving_before_the_first_save_does_not_hide_the_crash(self):
+        self.crash_with_18_open()
+        self.run_cli('archive', sid(7))
+        self.auto_save()
+        self.assertIn('would reopen 17 window(s)', self.run_cli('restore', '--dry-run'))
+
+    def test_include_closed_still_uses_the_newest_snapshot(self):
+        self.crash_with_18_open()
+        self.auto_save()
+        printed = self.run_cli('restore', '--include-closed')
+        self.assertIn('using the latest snapshot', printed)
+        self.assertEqual(len(self.reopened), 18)
+        self.open.remove(3)
+        self.auto_save()
+        self.assertIn('nothing to reopen', self.run_cli('restore'))
+
+
+class PositionTest(Machine):
+    """22 Dec 2026: with the Mac busy, iTerm took over 30 seconds to answer and every position was saved as none."""
+
+    def rows(self):
+        return {int(r['session'][:8]): r for r in self.newest()['saved']}
+
+    def test_a_timeout_keeps_the_last_known_position(self):
+        for argv in (['save'], ['save', '--merge']):
+            self.open, self.positions = [1, 2], True
+            self.run_cli('save')
+            read_at = self.clock
+            self.positions = False
+            for _ in range(2):      # carried over twice, still dated when it was read
+                self.clock += 1200
+                printed = self.run_cli(*argv)
+            self.assertEqual(self.rows()[2]['bounds'], [2, 2, 502, 302])
+            self.assertEqual(self.rows()[2]['term'], 'iTerm2')
+            self.assertEqual(self.rows()[2]['bounds_at'], read_at)
+            self.assertIn('kept the last known one for 2 window(s)', printed)
+
+    def test_a_fresh_reading_wins(self):
+        self.open = [1]
+        self.run_cli('save')
+        self.clock += 600
+        moved = {'/dev/ttys001': {'term': 'iTerm2', 'bounds': [9, 9, 99, 99], 'z': 0}}
+        with patch.object(cs, 'geometry', return_value=moved):
+            self.run_cli('save')
+        self.assertEqual(self.rows()[1]['bounds'], [9, 9, 99, 99])
+        self.assertEqual(self.rows()[1]['bounds_at'], self.clock)
+
+    def test_no_position_when_the_terminal_answered_without_one(self):
+        self.open = [1, 2]
+        self.run_cli('save')
+        with patch.object(cs, 'geometry', return_value={
+                '/dev/ttys001': {'term': 'iTerm2', 'bounds': [1, 1, 9, 9], 'z': 0}}):
+            self.run_cli('save')
+        self.assertIsNone(self.rows()[2]['bounds'])
+
+    def test_snapshots_without_a_reading_time_use_when_the_window_was_seen(self):
+        self.open = [1]
+        self.run_cli('save')
+        seen, doc = self.clock, self.newest()
+        doc['saved'][0].pop('bounds_at', None)
+        Path(cs.STATE).write_text(json.dumps(doc))
+        self.clock, self.positions = self.clock + 600, False
+        self.run_cli('save')
+        self.assertEqual(self.rows()[1]['bounds_at'], seen)
+
+    def test_list_and_doctor_show_how_old_a_kept_position_is(self):
+        self.open = [1]
+        self.run_cli('save')
+        self.assertNotIn('position', self.run_cli('list'))
+        self.clock, self.positions = self.clock + 7200, False
+        self.run_cli('save')
+        self.assertIn('position from 2 h ago', self.run_cli('list'))
+        printed = self.run_cli('doctor')
+        self.assertIn('position from 2 h ago', printed)
+        self.assertNotIn('unpositioned', printed)
+
+
+class WaitingWindowsTest(Machine):
+    """A restored window can stop at Claude Code's "Resume from summary?" question and wait there."""
+
+    def report(self, n, status, waiting=None, started=None):
+        (TMP / 'live' / ('%d.json' % n)).write_text(json.dumps({
+            'pid': n, 'sessionId': sid(n), 'cwd': '/w/%d' % n, 'status': status, 'waitingFor': waiting,
+            'startedAt': int((started or self.clock) * 1000)}))
+
+    def crashed_with(self, *windows):
+        self.open = list(windows)
+        self.auto_save()
+        self.crash()
+
+    def test_names_the_windows_waiting_at_a_question(self):
+        self.crashed_with(1, 2)
+        self.on_open = lambda n: self.report(n, *(('waiting', 'dialog open') if n == 2 else ('idle',)))
+        began = self.clock
+        printed = self.run_cli('restore')
+        waiting = printed.split('waiting for an answer')[1]
+        self.assertIn('/w/2', waiting)
+        self.assertNotIn('/w/1', waiting)
+        self.assertLess(self.clock - began, 30)     # both had settled: no need for the full minute
+
+    def test_says_nothing_when_the_question_is_answered_in_time(self):
+        self.crashed_with(1)
+        self.on_open = lambda n: self.report(n, 'waiting', 'dialog open')
+        real = self.sleep
+
+        def sleep(seconds):
+            real(seconds)
+            self.report(1, 'idle')
+        with patch.object(cs.time, 'sleep', sleep):
+            self.assertNotIn('waiting for an answer', self.run_cli('restore'))
+
+    def test_ignores_what_a_window_reported_before_the_crash(self):
+        self.crashed_with(1)
+        self.report(1, 'waiting', 'dialog open', started=self.clock - 5000)
+        began = self.clock
+        self.assertNotIn('waiting for an answer', self.run_cli('restore'))
+        self.assertLessEqual(self.clock - began, 65)
+
+    def test_a_half_written_file_does_no_harm(self):
+        self.crashed_with(1)
+        self.on_open = lambda n: (TMP / 'live/1.json').write_text('{"pid": 1, "sess')
+        self.assertIn('reopened 1 of 1', self.run_cli('restore'))
+
+
+class SessionMarkTest(unittest.TestCase):
+    PS = """    0 Tue Dec 22 11:01:30 2026     /sbin/launchd
+   88 Tue Dec 22 10:00:00 2026     /System/Library/CoreServices/loginwindow.app/Contents/MacOS/loginwindow
+%5d Tue Dec 22 11:01:42 2026     /System/Library/CoreServices/loginwindow.app/Contents/MacOS/loginwindow
+%5d Fri Dec  4 09:02:05 2026     /Applications/iTerm.app/Contents/MacOS/iTerm2
+%5d Tue Dec 22 11:02:41 2026     /Users/me/Library/Application Support/iTerm2/iTermServer-3.6.9
+""" % ((os.getuid(),) * 3)
+
+    def test_reads_this_users_login_and_terminal_start_times(self):
+        with patch.object(cs, 'sh', return_value=(0, self.PS, '')):
+            self.assertEqual(cs.session_mark(), {'login': 1797937302, 'iTerm2': 1796374925})
+
+    def test_unreadable_is_none(self):
+        with patch.object(cs, 'sh', return_value=(1, '', 'timed out')):
+            self.assertIsNone(cs.session_mark())
+
+
+if __name__ == '__main__':
+    unittest.main()

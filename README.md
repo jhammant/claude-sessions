@@ -42,6 +42,7 @@ claude-sessions save              # snapshot exactly the windows open now (--mer
 claude-sessions list              # show it, with a title per session
 claude-sessions restore           # reopen what was open and is missing, where it used to sit
                                   # (windows you'd already closed stay closed; --include-closed for those)
+claude-sessions restore --latest  # use the newest snapshot, even just after a crash
 claude-sessions restore --dry-run # print the commands, open nothing
 claude-sessions doctor            # show exactly what it can and cannot see
 
@@ -66,11 +67,34 @@ open, so running it twice doesn't give you duplicates:
 
 ```text
 $ claude-sessions restore
+using the latest snapshot from 2026-03-04 18:22, with 17 window(s) open
 reopening 5 window(s) via iTerm2 (12 already open, skipped) ...
 reopened 5 of 5 window(s)
 ```
 
 *(output above is illustrative)*
+
+An old, long conversation can come back stopped at Claude Code's "Resume from
+summary?" question. `restore` watches the windows it opened for up to a minute
+and lists any still waiting for an answer. It never answers for you.
+
+### After a crash or a logout
+
+`restore` brings back the windows that were open just before it, even if the
+automatic save has run since and seen them all gone:
+
+```text
+$ claude-sessions restore
+using the snapshot from 2026-03-04 06:17, with 18 window(s) open: the last one before the last crash, logout or restart (--latest uses the newest instead)
+reopening 18 window(s) via iTerm2 ...
+```
+
+Each snapshot notes when you logged in and when the terminal app started, so the
+next save can tell windows lost to a crash, a logout or iTerm2 quitting from
+windows you closed. The snapshot from before is kept until a restore has used it,
+or for 7 days. Once it has been used, a second `restore` leaves those windows
+alone. If there were two crashes and no restore in between, `restore` uses the
+later set and prints the command for the earlier one.
 
 ### Launch flags come back too
 
@@ -271,12 +295,14 @@ your work is a restore that half-succeeds followed by an automatic save
 overwriting the good snapshot with the smaller one. A save you run yourself
 records exactly what is open now (since 13 Nov 2026); add `--merge` to keep the
 older windows too. Every snapshot is also copied to
-`~/.claude/session-restore.d/` (last 30) — `list --history` and
-`restore --source <n>` go back.
+`~/.claude/session-restore.d/` (last 30, plus any from before a crash that still
+wait for a restore) — `list --history` and `restore --source <n>` go back.
 
 **It never fails silently.** `restore` verifies every window it creates, retries,
 and prints the exact command for anything it couldn't reopen. `doctor` says out
-loud when a window can't be identified or positioned.
+loud when a window can't be identified or positioned. If the terminal is too busy
+to say where its windows are, `save` keeps the last known positions, and `list`
+and `doctor` show how old they are.
 
 ## Scope
 

@@ -31,6 +31,7 @@ claude-sessions save                # snapshot the open windows
 claude-sessions list                # show the snapshot, with a title per session
 claude-sessions restore             # reopen whatever is missing, where it used to sit
 claude-sessions restore --dry-run   # print the commands, open nothing
+claude-sessions restore --latest    # use the newest snapshot, even just after a crash
 claude-sessions restore --layout grid
 claude-sessions arrange grid        # retile the windows that are open right now
 claude-sessions find gloss          # which window is that in? is it even open?
@@ -52,6 +53,18 @@ snapshot also remembers windows you closed earlier (marked `live: false`, kept
 for `--keep-hours`); they stay closed, so a crash brings back your 20 windows,
 not every window from the last three days. `--include-closed` reopens those too,
 and `find <name> --go` reopens a single one.
+
+After a crash, a logout or a terminal restart, plain `restore` uses the last
+snapshot from **before** it, even when the auto-save has since marked those
+windows closed. It prints which snapshot it chose, with its time and number of
+windows, so there is no need to look for the right file by hand. That snapshot is
+kept until a restore has used it, or for 7 days; a second `restore` does not
+reopen the set. After two crashes with no restore in between, it uses the later
+set and prints the `--source` command for the earlier one: offer that to the user.
+
+`restore` then watches the windows it opened for up to a minute and lists any
+stopped at a question, usually "Resume from summary?". Tell the user which ones;
+don't answer for them.
 
 Launch flags survive: a window started with `--dangerously-skip-permissions` or
 `--permission-mode <mode>` is reopened with it. A window with no recorded flag
@@ -133,11 +146,14 @@ than deleted, but marked closed, so plain `restore` leaves it alone.
 This matters because the failure that loses your work is a restore that only
 half-succeeds followed by an automatic save that overwrites the good snapshot
 with the smaller one. `save --replace` opts out when you really do want a clean
-slate. Every snapshot is also copied to `~/.claude/session-restore.d/` (last 30),
-so `list --history` and `restore --source <n>` can go back.
+slate. Every snapshot is also copied to `~/.claude/session-restore.d/` (last 30,
+plus any from before a crash that still wait for a restore), so `list --history`
+and `restore --source <n>` can go back.
 
 **It never fails silently.** If a window cannot be identified, positioned or
-reopened, it says so and prints the exact command to retry.
+reopened, it says so and prints the exact command to retry. When the terminal is
+too busy to give window positions, `save` keeps the last known ones; `list` and
+`doctor` show their age.
 
 ## How it finds the sessions
 

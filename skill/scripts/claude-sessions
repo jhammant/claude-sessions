@@ -12,6 +12,8 @@ sat on screen. This records that, and replays it.
     claude-sessions list                 show the snapshot
     claude-sessions list --history       show previous snapshots
     claude-sessions restore              reopen what was open at the snapshot and is missing, in its saved position
+                                         (after a crash or logout: what was open just before it)
+    claude-sessions restore --latest     use the newest snapshot, even just after a crash
     claude-sessions restore --include-closed   also reopen windows closed before the snapshot
     claude-sessions restore --dry-run    print what it would do
     claude-sessions restore --layout grid
@@ -26,6 +28,7 @@ sat on screen. This records that, and replays it.
 """
 
 import argparse
+import calendar
 import collections
 import glob
 import json
@@ -46,6 +49,7 @@ HISTDIR = os.environ.get("CLAUDE_SESSIONS_HISTORY", os.path.join(HOME, ".claude"
 PROJ = os.path.join(HOME, ".claude", "projects")
 PLIST = os.path.join(HOME, "Library", "LaunchAgents", "dev.claudesessions.snapshot.plist")
 KEEP_HISTORY = 30
+KEEP_LOST_DAYS = 7  # how long the snapshot from just before a crash waits for a restore to use it
 DEFAULT_KEEP_HOURS = 72
 
 WARNINGS = []
@@ -156,6 +160,27 @@ def discover():
             warn("could not read the working directory of pid %d (%s) — it will be missing "
                  "from the snapshot" % (w["pid"], w["cmd"][:60]))
     return [w for w in wins if w["cwd"]]
+
+
+MARKED = {"loginwindow": "login", "iTerm2": "iTerm2", "Terminal": "Terminal"}
+
+
+def session_mark():
+    """When this login and each terminal app started, e.g. {'login': 1797937302, 'iTerm2': 1797937325}.
+    A window can't outlive either, so a changed mark is how a crash, logout or restart shows up later.
+    None if ps can't say."""
+    rc, out, _ = sh(["env", "LC_ALL=C", "TZ=UTC0", "ps", "-axo", "uid=,lstart=,comm="])
+    if rc != 0:
+        return None
+    mark = {}
+    for line in out.splitlines():
+        f = line.split(None, 6)
+        key = MARKED.get(os.path.basename(f[6].strip())) if len(f) == 7 else None
+        if not key or f[0] != str(os.getuid()):
+            continue
+        start = calendar.timegm(time.strptime(" ".join(f[1:6]), "%a %b %d %H:%M:%S %Y"))
+        mark[key] = min(start, mark.get(key, start))
+    return mark
 
 
 def pid_cwd(pid, tries=3):
@@ -381,20 +406,23 @@ def load(path=STATE):
     return d
 
 
-def write_snapshot(rows, path=STATE):
-    doc = {"version": 2, "saved_at": int(time.time()), "saved": rows}
+def write_json(doc, path):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     tmp = path + ".tmp"
     with open(tmp, "w") as fh:
         json.dump(doc, fh, indent=2)
     os.replace(tmp, path)
+
+
+def write_snapshot(rows, mark=None, path=STATE):
+    doc = {"version": 2, "saved_at": int(time.time()), "mark": mark, "saved": rows}
+    write_json(doc, path)
     if path == STATE:
-        os.makedirs(HISTDIR, exist_ok=True)
-        hp = os.path.join(HISTDIR, "%d.json" % doc["saved_at"])
-        with open(hp, "w") as fh:
-            json.dump(doc, fh, indent=2)
+        write_json(doc, history_file(doc))
         old = sorted(glob.glob(os.path.join(HISTDIR, "*.json")))[:-KEEP_HISTORY]
         for f in old:
+            if awaiting_restore(load(f)):
+                continue
             try:
                 os.remove(f)
             except OSError:
@@ -406,7 +434,97 @@ def history():
     return sorted(glob.glob(os.path.join(HISTDIR, "*.json")), reverse=True)
 
 
+def history_file(doc):
+    return os.path.join(HISTDIR, "%d.json" % doc["saved_at"])
+
+
+# ---------------------------------------------------------------- after a crash
+#
+# 22 Dec 2026: after a logout the first auto-save marked all 18 lost windows closed, so plain restore brought
+# back almost nothing, and the good snapshot would have been pruned five hours later. So the save that finds
+# windows lost to a crash writes `lost_at` into the snapshot before it, and the restore that uses that
+# snapshot adds `restored_at`. In between, plain restore prefers it and pruning leaves it alone.
+
+def lost_windows(doc, open_ids, mark):
+    """The windows open in this snapshot that went down with the login or the terminal app since."""
+    before = (doc or {}).get("mark")
+    if not before or not mark:
+        return []
+    ended = {k for k, start in before.items() if mark.get(k) != start}
+    return [r for r in doc["saved"]
+            if r.get("live") and r.get("session") and r["session"] not in open_ids
+            and ("login" in ended or r.get("term") in ended or (ended and not r.get("term")))]
+
+
+def awaiting_restore(doc):
+    return bool(doc and doc.get("lost_at") and not doc.get("restored_at")
+                and time.time() - doc["lost_at"] < KEEP_LOST_DAYS * 86400)
+
+
+def annotate(doc, **when):
+    """Date an event in a snapshot's history copy; the first date for each event stands."""
+    path = history_file(doc)
+    kept = (load(path) if os.path.exists(path) else None) or dict(doc)
+    write_json(dict(when, **kept), path)
+
+
+def missing_from(doc, open_ids):
+    return [r for r in doc["saved"] if r.get("live") and r.get("session") and r["session"] not in open_ids]
+
+
+def choose_snapshot(open_ids, mark):
+    """(snapshot, was it the last one before a crash?) for a plain restore."""
+    latest = load()
+    if lost_windows(latest, open_ids, mark):
+        return latest, True             # nothing has been saved since the crash
+    before = next((d for d in map(load, history()) if d and d.get("lost_at")), None)
+    if awaiting_restore(before):
+        return before, True
+    return latest, False
+
+
+def mark_restored(doc, before_crash, open_ids):
+    """This snapshot has been used, and so has any other whose windows are all open again."""
+    now = int(time.time())
+    if before_crash or doc.get("lost_at"):
+        annotate(doc, lost_at=now, restored_at=now)
+    for d in map(load, history()):
+        if awaiting_restore(d) and not missing_from(d, open_ids):
+            annotate(d, restored_at=now)
+
+
+def point_at_older_sets(doc, open_ids):
+    """Two crashes without a restore in between leave two sets; say how to get the other one."""
+    for f in history():
+        d = load(f)
+        if awaiting_restore(d) and d["saved_at"] != doc.get("saved_at"):
+            missing = missing_from(d, open_ids)
+            if missing:
+                print("(%d window(s) lost in an earlier crash, last saved %s, were never restored:"
+                      " claude-sessions restore --source %s)" % (len(missing), stamp(d), shlex.quote(f)))
+
+
 # ---------------------------------------------------------------- commands
+
+def stamp(doc):
+    return time.strftime("%Y-%m-%d %H:%M", time.localtime(doc.get("saved_at", 0)))
+
+
+def ago(ts):
+    minutes = max(0, int((time.time() - ts) / 60))
+    if minutes < 60:
+        return "%d min ago" % minutes
+    return "%d h ago" % (minutes // 60) if minutes < 1440 else "%d d ago" % (minutes // 1440)
+
+
+def last_position(row, geo):
+    """A window's position from the previous snapshot, for when its terminal was too busy to answer.
+    None if the terminal did answer: then the window really has no position."""
+    if not row or not row.get("bounds") or row.get("term") in {g["term"] for g in geo.values()}:
+        return None
+    return {"term": row.get("term"), "bounds": row["bounds"],
+            "bounds_at": row.get("bounds_at") or row.get("last_seen") or 0}
+
 
 def cmd_save(args):
     # 13 Nov 2026 (Jon): a manual save records only what is open now. --merge keeps earlier windows too;
@@ -416,11 +534,17 @@ def cmd_save(args):
     if not wins and not args.replace:
         print("no running claude windows — leaving the existing snapshot alone")
         return 0
+    mark = session_mark()
     geo = geometry()
+    prev = load() or {"saved": []}
+    before = {r["session"]: r for r in prev["saved"] if r.get("session")}
     now = int(time.time())
-    rows = []
+    rows, carried = [], 0
     for w in wins:
-        g = geo.get(w["tty"], {})
+        g = geo.get(w["tty"])
+        if not g:
+            g = last_position(before.get(w["session"]), geo) or {}
+            carried += bool(g)
         f = os.path.join(PROJ, enc(w["cwd"]), (w["session"] or "") + ".jsonl")
         rows.append({
             "cwd": w["cwd"],
@@ -431,16 +555,16 @@ def cmd_save(args):
             "tty": w["tty"],
             "term": g.get("term"),
             "bounds": g.get("bounds"),
+            "bounds_at": g.get("bounds_at", now) if g else None,
             "last_seen": now,
             "live": True,
         })
 
     kept = 0
     if merge:
-        prev = load()
         have = {r["session"] for r in rows if r["session"]}
         cutoff = now - args.keep_hours * 3600
-        for r in (prev or {}).get("saved", []):
+        for r in prev["saved"]:
             sid = r.get("session")
             if not sid or sid in have:
                 continue
@@ -454,7 +578,9 @@ def cmd_save(args):
             kept += 1
 
     rows.sort(key=lambda r: (not r.get("live"), -(r.get("last_seen") or 0)))
-    write_snapshot(rows)
+    if lost_windows(prev, {w["session"] for w in wins}, mark):
+        annotate(prev, lost_at=now)
+    write_snapshot(rows, mark or prev.get("mark"))
     exact = sum(1 for r in rows if r.get("match") in ("resume", "start"))
     guess = sum(1 for r in rows if r.get("match") == "mtime")
     fresh = sum(1 for r in rows if r.get("match") == "fresh")
@@ -467,7 +593,9 @@ def cmd_save(args):
     print("  %d open now (%s)%s"
           % (len(wins), ", ".join(bits),
              ", %d remembered from a previous snapshot" % kept if kept else ""))
-    if not geo:
+    if carried:
+        print("  (the terminal did not give a position, so kept the last known one for %d window(s))" % carried)
+    elif not geo:
         print("  (no window positions captured — is iTerm2 or Terminal running?)")
     return 0
 
@@ -481,18 +609,17 @@ def cmd_list(args):
         print("%d snapshot(s), newest first:" % len(h))
         for i, f in enumerate(h):
             d = load(f) or {"saved": []}
-            ts = time.strftime("%Y-%m-%d %H:%M", time.localtime(d.get("saved_at", 0)))
             live = sum(1 for r in d["saved"] if r.get("live"))
-            print("  [%d] %s  %d window(s) (%d open at the time)  %s"
-                  % (i, ts, len(d["saved"]), live, os.path.basename(f)))
+            print("  [%d] %s  %d window(s) (%d open at the time)  %s%s"
+                  % (i, stamp(d), len(d["saved"]), live, os.path.basename(f),
+                     "  [before a crash, not restored yet]" if awaiting_restore(d) else ""))
         return 0
     d = load(args.source or STATE)
     if not d:
         print("no snapshot yet — run: claude-sessions save")
         return 1
     rows = d["saved"]
-    ts = time.strftime("%Y-%m-%d %H:%M", time.localtime(d.get("saved_at", 0)))
-    print("%d window(s), snapshot taken %s:" % (len(rows), ts))
+    print("%d window(s), snapshot taken %s:" % (len(rows), stamp(d)))
     running = {(w["cwd"], w.get("session")) for w in match_sessions(discover())}
     for r in rows:
         flags = []
@@ -504,6 +631,8 @@ def cmd_list(args):
             flags.append("id is a guess")
         if not r.get("bounds"):
             flags.append("no position")
+        elif r.get("bounds_at") and r["bounds_at"] < r.get("last_seen", 0):
+            flags.append("position from %s" % ago(r["bounds_at"]))
         print("  %s%s" % (r["cwd"], "   [" + ", ".join(flags) + "]" if flags else ""))
         print("     %s  %s" % ((r.get("session") or "-")[:8], (r.get("title") or "")[:72]))
     return 0
@@ -514,9 +643,21 @@ def claude_flags(r):
     return r.get("flags") or shlex.split(os.environ.get("CLAUDE_SESSIONS_CLAUDE_ARGS", ""))
 
 
+def without_repeats(argv):
+    """Drop a flag given twice with the same value (a shell wrapper adds its own on every restore). The last
+    of each stays, because the last one is what claude obeys."""
+    groups = []
+    for tok in argv:
+        if tok.startswith("-") or not groups:
+            groups.append([tok])
+        else:
+            groups[-1].append(tok)
+    return [tok for i, g in enumerate(groups) if g not in groups[i + 1:] for tok in g]
+
+
 def build_cmd(r):
     c = "cd %s && claude" % shlex.quote(r["cwd"])
-    for f in claude_flags(r):
+    for f in without_repeats(claude_flags(r)):
         c += " " + shlex.quote(f)
     if r.get("session"):
         c += " --resume %s" % r["session"]
@@ -773,6 +914,34 @@ def open_window(term, command, bounds, tabs=False):
     return False, err
 
 
+def report_waiting(rows, began, timeout=60, settled=10):
+    """Name the reopened windows that stopped at a question ("Resume from summary?" on an old, long one).
+    Claude Code publishes each window's state in LIVE_DIR; files from before the crash are ignored."""
+    want = {r["session"]: r for r in rows if r.get("session")}
+    if not want or not os.path.isdir(namer.LIVE_DIR):
+        return
+    print("checking whether any of them is waiting for you (up to %d s) ..." % timeout)
+    state, since, until = {}, time.time(), time.time() + timeout
+    while time.time() < until and not (len(state) == len(want) and time.time() - since >= settled):
+        time.sleep(2)
+        now = {}
+        for f in glob.glob(os.path.join(namer.LIVE_DIR, "*.json")):
+            try:
+                with open(f) as fh:
+                    d = json.load(fh)
+                if d.get("sessionId") in want and d.get("startedAt", 0) / 1000 >= began:
+                    now[d["sessionId"]] = d.get("waitingFor")
+            except Exception:
+                continue          # being written, or its window has just closed
+        if now != state:
+            state, since = now, time.time()
+    stuck = [want[sid] for sid in want if state.get(sid) == "dialog open"]
+    if stuck:
+        print("%d window(s) waiting for an answer from you (usually \"Resume from summary?\"):" % len(stuck))
+        for r in stuck:
+            print("  %s\n     %s  %s" % (r["cwd"], r["session"][:8], (r.get("title") or "")[:72]))
+
+
 def cmd_restore(args):
     src = args.source
     if src and src.isdigit():
@@ -782,12 +951,26 @@ def cmd_restore(args):
             print("no snapshot [%s] in history" % src)
             return 1
         src = h[i]
-    d = load(src or STATE)
+    running = {(w["cwd"], w.get("session")) for w in match_sessions(discover())}
+    open_ids = {sid for _, sid in running}
+    plain = not (src or args.latest or args.include_closed)
+    d, before_crash = choose_snapshot(open_ids, session_mark()) if plain else (load(src or STATE), False)
     if not d:
         print("no snapshot — run: claude-sessions save")
         return 1
+    newest = load() or d
+    print("using the %ssnapshot from %s, with %d window(s) open%s%s"
+          % ("" if src or before_crash else "latest ", stamp(d), sum(1 for r in d["saved"] if r.get("live", True)),
+             ": the last one before the last crash, logout or restart" if before_crash else "",
+             " (--latest uses the newest instead)"
+             if before_crash and newest.get("saved_at") != d["saved_at"] else ""))
+    if plain:
+        point_at_older_sets(d, open_ids)
     # a window with no conversation yet still deserves to come back, as an empty one
     rows = [r for r in d["saved"] if r.get("cwd")]
+    if before_crash:                    # you may have archived some of them since
+        since = {r.get("session") for r in newest["saved"] if r.get("archived")}
+        rows = [dict(r, archived=True) if r.get("session") in since else r for r in rows]
     archived = [r for r in rows if r.get("archived")]
     if archived and not args.include_archived:
         rows = [r for r in rows if not r.get("archived")]
@@ -798,7 +981,6 @@ def cmd_restore(args):
     if closed:
         rows = [r for r in rows if r.get("live") is not False]
 
-    running = {(w["cwd"], w.get("session")) for w in match_sessions(discover())}
     skipped = [r for r in rows if (r["cwd"], r["session"]) in running]
     if not args.force:
         rows = [r for r in rows if (r["cwd"], r["session"]) not in running]
@@ -812,6 +994,8 @@ def cmd_restore(args):
                  if archived else ""))
         if left_closed:
             print("(%s)" % left_closed)
+        if not args.dry_run:
+            mark_restored(d, before_crash, open_ids)
         return 0
     if archived and not args.include_archived:
         print("(%d archived window(s) left closed — see `claude-sessions page`)" % len(archived))
@@ -834,24 +1018,26 @@ def cmd_restore(args):
     print("reopening %d window(s) via %s%s ..."
           % (len(rows), term, " (%d already open, skipped)" % len(skipped) if skipped else ""))
 
-    ok, failed = 0, []
+    began, opened, failed = time.time(), [], []
     for i, (r, bb) in enumerate(zip(rows, rects)):
         good, out = open_window(term, build_cmd(r), bb, tabs=args.tabs and i > 0)
         if good:
-            ok += 1
+            opened.append(r)
         else:
             failed.append((r, out))
         time.sleep(args.pace)
 
-    print("reopened %d of %d window(s)" % (ok, len(rows)))
+    print("reopened %d of %d window(s)" % (len(opened), len(rows)))
     if failed:
         print("FAILED to reopen %d — rerun to retry just these:" % len(failed))
         for r, err in failed:
             print("  %s" % build_cmd(r))
             if err:
                 print("      %s" % err[:120])
-        return 1
-    return 0
+    else:
+        mark_restored(d, before_crash, open_ids | {r["session"] for r in opened})
+    report_waiting(opened, began)
+    return 1 if failed else 0
 
 
 MOVE_ITERM = """
@@ -1373,7 +1559,7 @@ def cmd_archive(args):
     if not hit:
         print("nothing matched")
         return 1
-    write_snapshot(d["saved"])
+    write_snapshot(d["saved"], d.get("mark"))  # still the windows of the login it was saved in
     print("%s %d conversation(s)" % ("un-archived" if args.undo else "archived", hit))
     print("  they stay in `claude-sessions page`; `restore` will leave them closed")
     return 0
@@ -1496,6 +1682,7 @@ def cmd_find(args):
 def cmd_doctor(args):
     wins = match_sessions(discover())
     geo = geometry()
+    saved = {r["session"]: r for r in (load() or {"saved": []})["saved"] if r.get("session")}
     print("terminal: %s" % (terminal_app() or "none running"))
     print("snapshot: %s%s" % (STATE, "" if os.path.exists(STATE) else "  (does not exist yet)"))
     print("history:  %d snapshot(s) in %s" % (len(history()), HISTDIR))
@@ -1505,7 +1692,10 @@ def cmd_doctor(args):
         print("  pid %-6d %-10s %-42s %s  %s"
               % (w["pid"], w["tty"].replace("/dev/", ""), w["cwd"],
                  (w.get("session") or "-")[:8], w.get("match")))
-        if not g:
+        kept = None if g else last_position(saved.get(w.get("session")), geo)
+        if kept:
+            print("         the terminal gave no position — keeping the saved position from %s" % ago(kept["bounds_at"]))
+        elif not g:
             print("         no window position — this window will come back unpositioned")
     guessed = [w for w in wins if w.get("match") == "mtime"]
     if guessed:
@@ -1640,6 +1830,8 @@ def main():
     s.add_argument("--force", action="store_true", help="reopen even what is already open")
     s.add_argument("--pace", type=float, default=0.5, help="seconds between windows")
     s.add_argument("--source", help="snapshot file, or an index from `list --history`")
+    s.add_argument("--latest", action="store_true",
+                   help="use the newest snapshot, even if the one from before a crash has not been restored")
     s.add_argument("--include-archived", action="store_true",
                    help="also reopen conversations you archived")
     s.add_argument("--include-closed", action="store_true",
