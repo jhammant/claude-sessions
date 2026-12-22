@@ -528,6 +528,132 @@ class RestoreAfterCrashTest(Machine):
         self.auto_save()
         self.assertIn('would reopen 17 window(s)', self.run_cli('restore', '--dry-run'))
 
+    def offered(self, *argv):
+        """{window: position} that a dry run would reopen, having checked that it changed nothing on disk."""
+        def disk():
+            return {str(f): f.read_bytes() for f in (TMP / 'state').rglob('*') if f.is_file()}
+        before = disk()
+        lines = [l for l in self.run_cli('restore', '--dry-run', *argv).splitlines() if '--resume ' in l]
+        self.assertEqual(disk(), before)
+        return {int(l.split('--resume ')[1][:8]): json.loads(l.split('@ ')[1]) if '@ ' in l else None for l in lines}
+
+    def assert_offered_after_another_crash(self, windows):
+        """Lose everything now, before any auto-save: the same windows are offered before and after the next one."""
+        expected = {n: [n, n, n + 500, n + 300] for n in windows}
+        self.crash()
+        self.assertEqual(self.offered(), expected)
+        self.open = [31]
+        self.auto_save()
+        self.assertEqual(self.offered(), expected)
+
+    def test_second_crash_before_the_next_save(self):
+        self.crash_with_18_open()
+        self.auto_save()
+        self.run_cli('restore')
+        self.assert_offered_after_another_crash(self.BEFORE + [21, 22, 23, 24])
+        self.run_cli('restore')
+        self.assertEqual(sorted(self.open), self.BEFORE + [21, 22, 23, 24, 31])
+        self.assertIn('nothing to reopen', self.run_cli('restore'))
+
+    def test_second_crash_when_nothing_was_saved_since_the_first(self):
+        self.crash_with_18_open()
+        self.run_cli('restore')
+        self.assert_offered_after_another_crash(self.BEFORE + [21, 22, 23, 24])
+
+    def test_second_crash_after_a_source_or_include_closed_restore(self):
+        for argv in (['--source', '1'], ['--include-closed']):
+            with self.subTest(argv):
+                shutil.rmtree(TMP / 'state', ignore_errors=True)
+                self.crash_with_18_open()
+                self.auto_save()
+                self.run_cli('restore', *argv)
+                self.assert_offered_after_another_crash(self.BEFORE + [21, 22, 23, 24])
+
+    def test_second_crash_after_reopening_them_all_by_hand(self):
+        self.crash_with_18_open()
+        self.auto_save()
+        self.open += self.BEFORE
+        self.assertIn('nothing to reopen', self.run_cli('restore'))
+        self.assert_offered_after_another_crash(self.BEFORE + [21, 22, 23, 24])
+
+    def test_second_crash_after_an_auto_save_in_the_middle_of_the_restore(self):
+        for saved_before in (0, 1):
+            with self.subTest(saved_before=saved_before):
+                shutil.rmtree(TMP / 'state', ignore_errors=True)
+                self.crash_with_18_open()
+                self.auto_save(saved_before)
+                self.on_open = lambda n: self.run_cli('save', '--merge') if n == 9 else None
+                self.run_cli('restore')
+                self.assert_offered_after_another_crash(self.BEFORE + [21, 22, 23, 24])
+
+    def test_auto_save_that_looked_mid_restore_but_writes_after_it(self):
+        self.crash_with_18_open()
+        self.auto_save()
+        state = {'inside': False}
+
+        def slow_geometry():        # the save has listed the windows; the whole restore happens before it writes
+            if not state['inside']:
+                state['inside'] = True
+                self.run_cli('restore')
+            return self.geometry()
+        with patch.object(cs, 'geometry', slow_geometry):
+            self.run_cli('save', '--merge')
+        self.assertEqual(len(self.reopened), 18)
+        self.assert_offered_after_another_crash(self.BEFORE + [21, 22, 23, 24])
+
+    def test_auto_save_before_the_reopened_windows_have_started(self):
+        self.crash_with_18_open()
+        self.auto_save()
+        self.run_cli('restore')
+        starting, self.open = self.open, [21, 22, 23, 24, 1, 2]
+        self.run_cli('save', '--merge')
+        self.open = starting
+        self.assert_offered_after_another_crash(self.BEFORE + [21, 22, 23, 24])
+
+    def test_save_soon_after_a_second_crash_does_not_count_the_lost_windows_as_open(self):
+        self.crash_with_18_open()
+        self.auto_save()
+        self.run_cli('restore')
+        self.crash(then_open=[31], logout=False)
+        self.clock -= 50        # within the time allowed for a reopened window to start
+        self.run_cli('save', '--merge')
+        self.assertEqual([r['session'] for r in self.newest()['saved'] if r['live']], [sid(31)])
+        self.assertEqual(sorted(self.offered()), self.BEFORE + [21, 22, 23, 24])
+
+    def test_reopened_then_closed_by_hand_stays_closed_once_a_save_has_looked(self):
+        self.crash_with_18_open()
+        self.auto_save()
+        self.run_cli('restore')
+        self.open.remove(3)
+        self.auto_save()
+        self.assertEqual(self.offered(), {})
+        self.assert_offered_after_another_crash([n for n in self.BEFORE if n != 3] + [21, 22, 23, 24])
+
+    def test_second_crash_after_a_restore_with_failures(self):
+        for saved_before in (0, 1):
+            with self.subTest(saved_before=saved_before):
+                shutil.rmtree(TMP / 'state', ignore_errors=True)
+                self.crash_with_18_open()
+                self.auto_save(saved_before)
+                self.refuses = {5, 6}
+                self.run_cli('restore')
+                self.refuses = set()
+                self.assertEqual(sorted(self.offered()), [5, 6])    # no crash: the same snapshot is retried
+                self.crash()
+                opened = [n for n in self.BEFORE if n not in (5, 6)] + [21, 22, 23, 24]
+                self.assertEqual(sorted(self.offered()), sorted(opened))
+                printed = self.run_cli('restore', '--dry-run')
+                self.assertIn('(2 window(s) lost in an earlier crash', printed)
+                self.assertIn('--source %s' % self.good, printed)
+
+    def test_the_position_kept_is_where_the_window_was_put(self):
+        self.open = [1, 2]
+        self.auto_save()
+        self.crash()
+        self.run_cli('restore', '--layout', 'columns', '--rect', '0,0,1000,600')
+        self.crash()
+        self.assertEqual(self.offered(), {1: [4, 4, 496, 596], 2: [504, 4, 996, 596]})
+
     def test_include_closed_still_uses_the_newest_snapshot(self):
         self.crash_with_18_open()
         self.auto_save()

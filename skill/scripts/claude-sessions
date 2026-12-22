@@ -49,6 +49,7 @@ HISTDIR = os.environ.get("CLAUDE_SESSIONS_HISTORY", os.path.join(HOME, ".claude"
 PROJ = os.path.join(HOME, ".claude", "projects")
 PLIST = os.path.join(HOME, "Library", "LaunchAgents", "dev.claudesessions.snapshot.plist")
 KEEP_HISTORY = 30
+STARTING = 120  # seconds a reopened window may take before a save can list it
 KEEP_LOST_DAYS = 7  # how long the snapshot from just before a crash waits for a restore to use it
 DEFAULT_KEEP_HOURS = 72
 
@@ -526,10 +527,63 @@ def last_position(row, geo):
             "bounds_at": row.get("bounds_at") or row.get("last_seen") or 0}
 
 
+def window_row(w, g, now):
+    """A snapshot row for an open window; g is its position, or {}."""
+    f = os.path.join(PROJ, enc(w["cwd"]), (w["session"] or "") + ".jsonl")
+    return {
+        "cwd": w["cwd"],
+        "session": w["session"],
+        "title": title(f) if w["session"] and os.path.exists(f) else "",
+        "flags": w.get("flags") or [],
+        "match": w["match"],
+        "tty": w["tty"],
+        "term": g.get("term"),
+        "bounds": g.get("bounds"),
+        "bounds_at": g.get("bounds_at", now) if g else None,
+        "last_seen": now,
+        "live": True,
+    }
+
+
+def record_open(wins, looked, reopened):
+    """After a restore, add what is open now to the newest snapshot, so another crash before the next save
+    loses nothing. wins were found open at `looked`; reopened are the rows restore has just opened. It only
+    marks a window closed if it went down with an earlier login or terminal app and was not reopened."""
+    mark = session_mark()
+
+    def unrecorded(newest):
+        if newest.get("saved_at", 0) > looked:
+            return []                   # a save has looked at the screen since we did
+        live = {r.get("session") for r in newest["saved"] if r.get("live")}
+        return [w for w in wins if w.get("session") and w["session"] not in live]
+
+    newest = load() or {"saved": []}
+    geo = geometry() if unrecorded(newest) else {}
+    newest = load() or newest           # a save may have run while the terminal was answering
+    before = {r["session"]: r for r in newest["saved"] if r.get("session")}
+    now = int(time.time())
+    rows = {w["session"]: window_row(w, geo.get(w["tty"]) or last_position(before.get(w["session"]), geo) or {}, now)
+            for w in unrecorded(newest)}
+    for r in reopened:
+        if r.get("session"):
+            rows[r["session"]] = dict(r, live=True, last_seen=now, reopened_at=now)
+            rows[r["session"]].pop("archived", None)
+    if not rows:
+        return
+    lost = {r["session"] for r in lost_windows(newest, {w.get("session") for w in wins} | set(rows), mark)}
+    if lost:
+        annotate(newest, lost_at=now)
+    rest = [dict(r, live=False) if r.get("session") in lost else r
+            for r in newest["saved"] if r.get("session") not in rows]
+    write_snapshot(sorted([*rows.values(), *rest], key=lambda r: (not r.get("live"), -(r.get("last_seen") or 0))),
+                   mark or newest.get("mark"))
+
+
 def cmd_save(args):
     # 13 Nov 2026 (Jon): a manual save records only what is open now. --merge keeps earlier windows too;
     # the launchd auto-save passes it, so a save during shutdown can't shrink a good snapshot.
     merge = bool(getattr(args, "merge", False)) and not args.replace
+    looked = time.time()
     wins = match_sessions(discover())
     if not wins and not args.replace:
         print("no running claude windows — leaving the existing snapshot alone")
@@ -545,20 +599,9 @@ def cmd_save(args):
         if not g:
             g = last_position(before.get(w["session"]), geo) or {}
             carried += bool(g)
-        f = os.path.join(PROJ, enc(w["cwd"]), (w["session"] or "") + ".jsonl")
-        rows.append({
-            "cwd": w["cwd"],
-            "session": w["session"],
-            "title": title(f) if w["session"] and os.path.exists(f) else "",
-            "flags": w.get("flags") or [],
-            "match": w["match"],
-            "tty": w["tty"],
-            "term": g.get("term"),
-            "bounds": g.get("bounds"),
-            "bounds_at": g.get("bounds_at", now) if g else None,
-            "last_seen": now,
-            "live": True,
-        })
+        rows.append(window_row(w, g, now))
+    prev = load() or prev               # a restore may have finished since we looked
+    lost = {r["session"] for r in lost_windows(prev, {w["session"] for w in wins}, mark)}
 
     kept = 0
     if merge:
@@ -573,12 +616,13 @@ def cmd_save(args):
             if not os.path.exists(os.path.join(PROJ, enc(r["cwd"]), sid + ".jsonl")):
                 continue
             r = dict(r)
-            r["live"] = False
+            # a window restore has only just opened may not have been up yet when we looked
+            r["live"] = bool(r.get("live") and sid not in lost and r.get("reopened_at", 0) > looked - STARTING)
             rows.append(r)
             kept += 1
 
     rows.sort(key=lambda r: (not r.get("live"), -(r.get("last_seen") or 0)))
-    if lost_windows(prev, {w["session"] for w in wins}, mark):
+    if lost:
         annotate(prev, lost_at=now)
     write_snapshot(rows, mark or prev.get("mark"))
     exact = sum(1 for r in rows if r.get("match") in ("resume", "start"))
@@ -951,7 +995,9 @@ def cmd_restore(args):
             print("no snapshot [%s] in history" % src)
             return 1
         src = h[i]
-    running = {(w["cwd"], w.get("session")) for w in match_sessions(discover())}
+    looked = time.time()
+    wins = match_sessions(discover())
+    running = {(w["cwd"], w.get("session")) for w in wins}
     open_ids = {sid for _, sid in running}
     plain = not (src or args.latest or args.include_closed)
     d, before_crash = choose_snapshot(open_ids, session_mark()) if plain else (load(src or STATE), False)
@@ -965,7 +1011,7 @@ def cmd_restore(args):
              " (--latest uses the newest instead)"
              if before_crash and newest.get("saved_at") != d["saved_at"] else ""))
     if plain:
-        point_at_older_sets(d, open_ids)
+        point_at_older_sets(d, open_ids | {r.get("session") for r in d["saved"] if r.get("live")})
     # a window with no conversation yet still deserves to come back, as an empty one
     rows = [r for r in d["saved"] if r.get("cwd")]
     if before_crash:                    # you may have archived some of them since
@@ -995,6 +1041,7 @@ def cmd_restore(args):
         if left_closed:
             print("(%s)" % left_closed)
         if not args.dry_run:
+            record_open(wins, looked, [])
             mark_restored(d, before_crash, open_ids)
         return 0
     if archived and not args.include_archived:
@@ -1022,12 +1069,15 @@ def cmd_restore(args):
     for i, (r, bb) in enumerate(zip(rows, rects)):
         good, out = open_window(term, build_cmd(r), bb, tabs=args.tabs and i > 0)
         if good:
-            opened.append(r)
+            placed = {"bounds": bb, "bounds_at": int(time.time())} if bb and not args.tabs else {}
+            opened.append(dict(r, term=term, **placed))
         else:
             failed.append((r, out))
         time.sleep(args.pace)
 
     print("reopened %d of %d window(s)" % (len(opened), len(rows)))
+    if opened:
+        record_open(wins, looked, opened)
     if failed:
         print("FAILED to reopen %d — rerun to retry just these:" % len(failed))
         for r, err in failed:

@@ -92,8 +92,8 @@ reopening 18 window(s) via iTerm2 ...
 Each snapshot notes when you logged in and when the terminal app started, so the
 next save can tell windows lost to a crash, a logout or iTerm2 quitting from
 windows you closed. The snapshot from before is kept until a restore has used it,
-or for 7 days. Once it has been used, a second `restore` leaves those windows
-alone. If there were two crashes and no restore in between, `restore` uses the
+or for 7 days, and is used only once. `restore` records the windows it opened
+straight away, so another crash before the next save doesn't lose them. If there were two crashes and no restore in between, `restore` uses the
 later set and prints the command for the earlier one.
 
 ### Launch flags come back too

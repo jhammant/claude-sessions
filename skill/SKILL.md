@@ -58,8 +58,9 @@ After a crash, a logout or a terminal restart, plain `restore` uses the last
 snapshot from **before** it, even when the auto-save has since marked those
 windows closed. It prints which snapshot it chose, with its time and number of
 windows, so there is no need to look for the right file by hand. That snapshot is
-kept until a restore has used it, or for 7 days; a second `restore` does not
-reopen the set. After two crashes with no restore in between, it uses the later
+kept until a restore has used it, or for 7 days, and is used only once. `restore`
+records the windows it opened straight away, so another crash before the next
+save does not lose them. After two crashes with no restore in between, it uses the later
 set and prints the `--source` command for the earlier one: offer that to the user.
 
 `restore` then watches the windows it opened for up to a minute and lists any
