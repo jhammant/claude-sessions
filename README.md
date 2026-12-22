@@ -76,7 +76,9 @@ reopened 5 of 5 window(s)
 
 An old, long conversation can come back stopped at Claude Code's "Resume from
 summary?" question. `restore` watches the windows it opened for up to a minute
-and lists any still waiting for an answer. It never answers for you.
+and lists any still waiting for an answer. It never answers for you. It also names
+any window that opened but where claude never started (a broken `PATH` after an
+upgrade, say); run the same restore again to retry just those.
 
 ### After a crash or a logout
 
@@ -91,10 +93,12 @@ reopening 18 window(s) via iTerm2 ...
 
 Each snapshot notes when you logged in and when the terminal app started, so the
 next save can tell windows lost to a crash, a logout or iTerm2 quitting from
-windows you closed. The snapshot from before is kept until a restore has used it,
-or for 7 days, and is used only once. `restore` records the windows it opened
-straight away, so another crash before the next save doesn't lose them. If there were two crashes and no restore in between, `restore` uses the
-later set and prints the command for the earlier one.
+windows you closed. Only the windows the crash took come back. Each is offered until
+a save or a restore has seen claude running in it, for up to 7 days; after that it is
+an ordinary window again, and if you close it, it stays closed. `restore` records the
+windows it opened straight away, so another crash before the next save doesn't lose
+them. If there were two crashes and no restore in between, `restore` uses the later
+set and prints the command for the earlier one.
 
 ### Launch flags come back too
 
@@ -295,8 +299,8 @@ your work is a restore that half-succeeds followed by an automatic save
 overwriting the good snapshot with the smaller one. A save you run yourself
 records exactly what is open now (since 13 Nov 2026); add `--merge` to keep the
 older windows too. Every snapshot is also copied to
-`~/.claude/session-restore.d/` (last 30, plus any from before a crash that still
-wait for a restore) — `list --history` and `restore --source <n>` go back.
+`~/.claude/session-restore.d/` (last 30, plus any with windows still to
+restore after a crash) — `list --history` and `restore --source <n>` go back.
 
 **It never fails silently.** `restore` verifies every window it creates, retries,
 and prints the exact command for anything it couldn't reopen. `doctor` says out
@@ -308,7 +312,8 @@ and `doctor` show how old they are.
 
 macOS. Drives iTerm2 if it's running, Terminal otherwise — iTerm2 is the
 better-tested path. Read-only apart from two files under `~/.claude`
-(`session-restore.json`, override with `CLAUDE_SESSIONS_STATE`, and the
+(`session-restore.json`, override with `CLAUDE_SESSIONS_STATE`, with its
+history folder and a lock file beside it, and the
 generated `sessions.html`). Nothing is sent anywhere.
 
 ## Licence

@@ -3,7 +3,10 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import shutil
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -298,6 +301,8 @@ class Machine(unittest.TestCase):
         self.running = {'login': 1000, 'iTerm2': 1005}
         self.reopened = []
         self.refuses = set()    # windows the terminal fails to open
+        self.broken = set()     # windows whose terminal opens, but claude stops at once with an error
+        self.fresh = set()      # windows with no conversation yet
         self.on_open = lambda n: None
         for target, name, new in (
                 (cs, 'PROJ', str(TMP / 'projects')),
@@ -322,7 +327,7 @@ class Machine(unittest.TestCase):
         f.parent.mkdir(parents=True, exist_ok=True)
         f.touch()
         return {'pid': n, 'tty': '/dev/ttys%03d' % n, 'cwd': '/w/%d' % n, 'cmd': 'claude', 'flags': [],
-                'session': sid(n), 'match': 'resume'}
+                'session': None if n in self.fresh else sid(n), 'match': 'fresh' if n in self.fresh else 'resume'}
 
     def geometry(self):
         return {'/dev/ttys%03d' % n: {'term': 'iTerm2', 'bounds': [n, n, n + 500, n + 300], 'z': 0}
@@ -332,10 +337,11 @@ class Machine(unittest.TestCase):
         self.clock += seconds
 
     def open_window(self, term, command, bounds, tabs=False):
-        n = int(command.split('--resume ')[1][:8])
+        n = int(re.match(r'cd /w/(\d+) ', command)[1])
         if n in self.refuses:
             return False, 'timed out'
-        self.open.append(n)
+        if n not in self.broken:
+            self.open.append(n)
         self.reopened.append((n, bounds))
         self.on_open(n)
         return True, '/dev/ttys%03d' % n
@@ -663,6 +669,327 @@ class RestoreAfterCrashTest(Machine):
         self.open.remove(3)
         self.auto_save()
         self.assertIn('nothing to reopen', self.run_cli('restore'))
+
+
+class StillToRestoreTest(Machine):
+    """Review of 22 Dec 2026: the snapshot from before a crash was used, or not, as a whole. Restore reopened windows
+    closed on purpose since, and forgot windows in which claude never started. Now each window is tracked."""
+
+    def crash_with(self, *windows, then_open=(9,)):
+        self.open = list(windows)
+        self.auto_save(2)
+        self.good = Path(cs.HISTDIR) / ('%d.json' % self.newest()['saved_at'])
+        self.crash(then_open=then_open)
+
+    def offered(self, *argv):
+        lines = [l for l in self.run_cli('restore', '--dry-run', *argv).splitlines() if '  cd /w/' in l]
+        return sorted(int(re.search(r'cd /w/(\d+) ', l)[1]) for l in lines)
+
+    def restored(self, *argv):
+        already = len(self.reopened)
+        printed = self.run_cli('restore', *argv)
+        return sorted(n for n, _ in self.reopened[already:]), printed
+
+    # ---- windows closed on purpose since the crash
+
+    def test_reopened_by_hand_then_closed_stays_closed(self):
+        self.crash_with(1, 2, 3, 4, 5, 6)
+        self.auto_save()
+        self.open += [1, 2, 3, 4, 5, 6]
+        self.auto_save()
+        self.open = [1, 2, 3, 4, 9]
+        self.auto_save(3)
+        self.assertEqual(self.offered(), [])
+
+    def test_some_reopened_by_hand_leaves_only_the_others(self):
+        self.crash_with(1, 2, 3)
+        self.auto_save()
+        self.open.append(1)
+        self.auto_save()
+        self.open.remove(1)
+        self.auto_save()
+        printed = self.run_cli('restore', '--dry-run')
+        self.assertEqual(self.offered(), [2, 3])
+        self.assertIn('3 window(s) open, 2 still to restore', printed)
+        self.assertIn('1 window(s) you had already closed left closed', printed)
+
+    def test_when_one_terminal_app_quits_only_its_windows_come_back(self):
+        self.running['Terminal'] = 2000
+        self.open = [1, 2, 3, 4, 5, 6]
+        apps = {n: {'term': 'Terminal' if n == 6 else 'iTerm2', 'bounds': [n, n, 99, 99], 'z': 0} for n in self.open}
+        with patch.object(cs, 'geometry', lambda: {'/dev/ttys%03d' % n: apps[n] for n in self.open}):
+            self.auto_save()
+            del self.running['Terminal']
+            self.open = [1, 2, 3, 4, 5]
+            self.assertEqual(self.offered(), [6])       # before a save has looked
+            self.auto_save()
+            self.open = [1]
+            self.auto_save(40)
+            self.assertEqual(self.restored()[0], [6])
+
+    def test_closing_a_restored_window_while_another_failed(self):
+        self.crash_with(1, 2, 3, 4, 5, 6)
+        self.auto_save()
+        self.refuses = {6}
+        self.restored()
+        self.open.remove(2)
+        self.auto_save(2)
+        self.refuses = set()
+        self.assertEqual(self.restored()[0], [6])
+
+    def test_reopened_by_hand_and_seen_only_by_a_restore(self):
+        self.crash_with(1, 2, 3)                # nothing is saved between the crash and the restore
+        self.open += [1, 2, 3]
+        self.assertIn('nothing to reopen', self.run_cli('restore'))
+        self.open.remove(2)
+        self.auto_save()
+        self.assertEqual(self.offered(), [])
+
+    # ---- a terminal that opens is not yet a restored window
+
+    def test_claude_never_starting_is_said_and_retried(self):
+        self.crash_with(1, 2, 3, 4, 5, 6)
+        self.auto_save()
+        self.broken = {1, 2, 3, 4, 5, 6}
+        printed = self.restored()[1]
+        self.assertIn('claude has NOT STARTED in 6 of them', printed)
+        self.auto_save(40)
+        self.assertTrue(self.good.exists())
+        self.broken = set()
+        self.assertEqual(self.restored()[0], [1, 2, 3, 4, 5, 6])
+        self.assertEqual(self.offered(), [])
+
+    def test_only_the_windows_that_did_not_start_are_named_and_retried(self):
+        self.crash_with(1, 2, 3)                # also when the restore comes before the first save
+        self.broken = {2}
+        named = self.restored()[1].split('NOT STARTED in 1 of them')[1]
+        self.assertIn('/w/2 ', named)
+        self.assertNotIn('/w/1 ', named)
+        self.auto_save(2)
+        self.assertEqual(self.offered(), [2])
+
+    def test_starting_after_restore_has_stopped_looking_counts(self):
+        self.crash_with(1, 2)
+        self.auto_save()
+        self.broken = {2}
+        self.restored()
+        self.open.append(2)                     # it was only slow
+        self.auto_save()
+        self.open.remove(2)
+        self.auto_save()
+        self.assertEqual(self.offered(), [])
+
+    def test_the_same_without_a_crash(self):
+        for problem in ('broken', 'refuses'):
+            with self.subTest(problem):
+                shutil.rmtree(TMP / 'state', ignore_errors=True)
+                self.open = [1, 2, 3]
+                self.auto_save()
+                self.open = [1]
+                setattr(self, problem, {3})
+                self.assertEqual(self.restored()[0], [2, 3] if problem == 'broken' else [2])
+                self.auto_save(2)
+                setattr(self, problem, set())
+                printed = self.run_cli('restore', '--dry-run')
+                self.assertIn('the last restore from it did not finish', printed)
+                self.assertEqual(self.offered(), [3])
+
+    def test_a_restore_stopped_while_it_watches_forgets_nothing(self):
+        self.crash_with(1, 2)
+        self.auto_save()
+        self.broken = {1, 2}
+        with patch.object(cs, 'watch_start', side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            self.run_cli('restore')
+        self.auto_save(2)
+        self.assertEqual(self.offered(), [1, 2])
+
+    # ---- two crashes
+
+    def test_the_older_set_never_comes_back_unasked(self):
+        self.crash_with(1, 2, 3, 4, 5, 6, then_open=[7])
+        self.auto_save()
+        self.crash(then_open=[9])
+        self.auto_save()
+        self.assertEqual(self.restored()[0], [7])
+        self.auto_save(80)
+        opened, printed = self.restored()
+        self.assertEqual(opened, [])
+        self.assertIn('6 window(s) lost in an earlier crash', printed)
+        self.assertEqual(self.restored('--source', str(self.good))[0], [1, 2, 3, 4, 5, 6])
+        self.auto_save(40)                      # nothing waits any more, so both are pruned
+        self.assertEqual(len(cs.history()), cs.KEEP_HISTORY)
+
+    def test_an_explicit_restore_does_not_hide_the_set_that_waits(self):
+        self.crash_with(1, 2, 3)
+        self.auto_save()
+        self.open.append(4)
+        self.auto_save()
+        self.open.remove(4)
+        self.assertEqual(self.restored('--latest')[0], [4])
+        self.assertEqual(self.offered(), [1, 2, 3])
+
+    def test_the_hint_says_when_its_command_reopens_more(self):
+        self.crash_with(1, 2, 3, then_open=[1, 7])
+        self.auto_save()
+        self.crash(then_open=[9])
+        self.auto_save()
+        printed = self.restored()[1]
+        self.assertIn('2 window(s) lost in an earlier crash', printed)
+        self.assertNotIn('also reopens', printed)
+        self.open.remove(1)
+        self.auto_save()
+        self.assertIn('also reopens 1 you have closed since', self.run_cli('restore', '--dry-run'))
+
+    # ---- the login and terminal start times can't be read
+
+    def test_first_save_after_a_crash_cannot_read_the_mark(self):
+        for argv in (['save', '--merge'], ['save']):
+            with self.subTest(argv):
+                shutil.rmtree(TMP / 'state', ignore_errors=True)
+                self.crash_with(1, 2, 3, 4, 5, 6)
+                self.clock += 600
+                with patch.object(cs, 'session_mark', return_value=None):
+                    self.assertIn('could not tell whether 6 missing window(s)', self.run_cli(*argv))
+                self.assertEqual(self.offered(), [1, 2, 3, 4, 5, 6])
+                self.auto_save(40)
+                self.assertEqual(self.offered(), [1, 2, 3, 4, 5, 6])
+
+    def test_closed_by_hand_is_settled_by_the_next_save_that_can_read_it(self):
+        self.open = [1, 2]
+        self.auto_save()
+        self.open = [1]
+        with patch.object(cs, 'session_mark', return_value=None):
+            self.auto_save()
+        self.auto_save()
+        self.assertEqual(self.offered(), [])
+
+    def test_a_crash_while_a_save_is_looking(self):
+        def dies_after(wins):
+            self.crash(then_open=[9])
+            return wins
+        for sees_them in (True, False):         # the windows go just after, or just before, it has listed them
+            with self.subTest(sees_them=sees_them):
+                shutil.rmtree(TMP / 'state', ignore_errors=True)
+                self.open = [1, 2, 3]
+                self.auto_save()
+                found = [self.window(n) for n in ([1, 2, 3] if sees_them else [9])]
+                with patch.object(cs, 'match_sessions', lambda _: dies_after(found)):
+                    self.run_cli('save', '--merge')
+                self.auto_save()
+                self.assertEqual(self.offered(), [1, 2, 3])
+
+    # ---- archived since the crash
+
+    def test_archived_since_the_crash_stays_closed_whatever_is_saved_after(self):
+        for hours, argv in ((0, ['save']), (73, ['save', '--merge'])):     # either way its row is dropped
+            shutil.rmtree(TMP / 'state', ignore_errors=True)
+            self.crash_with(1, 2, 3)
+            self.auto_save()
+            self.run_cli('archive', sid(2))
+            self.clock += 60 + hours * 3600
+            self.run_cli(*argv)
+            self.assertNotIn(sid(2), [r['session'] for r in self.newest()['saved']])
+            self.assertEqual(self.offered(), [1, 3])
+
+    def test_archive_and_undo_reach_a_window_the_newest_snapshot_has_dropped(self):
+        self.crash_with(1, 2, 3)
+        self.run_cli('save')
+        self.clock += 60
+        self.run_cli('save')
+        self.assertIn('archived 1 conversation(s)', self.run_cli('archive', sid(2)))
+        self.assertEqual(self.offered(), [1, 3])
+        self.assertIn('un-archived 1 conversation(s)', self.run_cli('archive', '--undo', sid(2)))
+        self.assertEqual(self.offered(), [1, 2, 3])
+
+    # ---- a save and a restore at the same time
+
+    def test_a_restore_cannot_slip_between_a_saves_last_read_and_its_write(self):
+        probe = ("import fcntl, sys\n"
+                 "try: fcntl.flock(open(sys.argv[1], 'w'), fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+                 "except BlockingIOError: print('locked')")
+        def is_locked():
+            return 'locked' in subprocess.run([sys.executable, '-c', probe, cs.STATE + '.lock'],
+                                              capture_output=True, text=True).stdout
+        during, real = [], cs.write_json
+
+        def write_json(doc, path):
+            during.append(is_locked())
+            real(doc, path)
+        with patch.object(cs, 'write_json', write_json):
+            self.crash_with(1, 2)
+            self.auto_save()
+            self.run_cli('archive', sid(2))
+            self.run_cli('restore')
+        self.assertGreater(len(during), 8)
+        self.assertTrue(all(during))
+        self.assertFalse(is_locked())
+
+    def test_a_save_reads_the_snapshot_again_once_it_holds_the_lock(self):
+        self.crash_with(1, 2, 3)
+        self.auto_save()
+        real, state = cs.snapshot_lock, {'inside': False}
+
+        def slow_lock():                        # the whole restore happens while the save waits for the lock
+            if not state['inside']:
+                state['inside'] = True
+                self.run_cli('restore')
+            return real()
+        with patch.object(cs, 'snapshot_lock', slow_lock):
+            self.run_cli('save', '--merge')
+        self.crash()
+        self.assertEqual(self.offered(), [1, 2, 3, 9])
+
+    def test_two_saves_do_not_share_a_temporary_file(self):
+        names = []
+        with patch.object(cs.os, 'replace', lambda a, b: names.append(a)):
+            for pid in (11, 12):
+                with patch.object(cs.os, 'getpid', return_value=pid):
+                    cs.write_json({}, str(TMP / 'x.json'))
+        self.assertEqual(len(set(names)), 2)
+
+    # ---- windows with no conversation yet
+
+    def test_a_fresh_window_comes_back_with_the_others_and_survives_a_second_crash(self):
+        self.fresh = {2}
+        self.crash_with(1, 2)
+        self.auto_save()
+        self.assertEqual(self.restored()[0], [1, 2])
+        self.crash()
+        self.assertEqual(self.offered(), [1, 2, 9])
+        self.open = [8]
+        self.auto_save()
+        self.assertEqual(self.restored()[0], [1, 2, 9])
+        self.auto_save(2)
+        self.assertEqual(self.offered(), [])
+
+    def test_a_fresh_window_restored_to_another_tty_is_not_offered_twice(self):
+        self.fresh = {2}
+        self.open = [1, 2]
+        self.auto_save()
+        self.open = [1]
+        real = self.open_window
+        with patch.object(cs, 'open_window', lambda *a, **k: (real(*a, **k)[0], '/dev/ttys777')), \
+                patch.object(cs, 'watch_start', lambda rows, began: {cs.key(r) for r in rows}):
+            self.assertEqual(self.restored()[0], [2])
+        self.crash()
+        self.assertEqual(self.offered(), [1, 2])
+
+    def test_a_fresh_window_that_has_begun_its_conversation_is_not_lost(self):
+        self.fresh = {2}
+        self.open = [1, 2]
+        self.auto_save()
+        self.crash(then_open=[2, 9])
+        self.fresh = set()
+        self.auto_save()
+        self.assertEqual(self.offered(), [1])
+
+    def test_losing_only_a_fresh_window_does_not_hide_an_earlier_crash(self):
+        self.fresh = {7}
+        self.crash_with(1, 2, 3, then_open=[7])
+        self.auto_save()
+        self.crash(then_open=[9])
+        self.auto_save()
+        self.assertEqual(self.offered(), [1, 2, 3])
 
 
 class PositionTest(Machine):

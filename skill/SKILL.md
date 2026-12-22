@@ -57,15 +57,18 @@ and `find <name> --go` reopens a single one.
 After a crash, a logout or a terminal restart, plain `restore` uses the last
 snapshot from **before** it, even when the auto-save has since marked those
 windows closed. It prints which snapshot it chose, with its time and number of
-windows, so there is no need to look for the right file by hand. That snapshot is
-kept until a restore has used it, or for 7 days, and is used only once. `restore`
-records the windows it opened straight away, so another crash before the next
-save does not lose them. After two crashes with no restore in between, it uses the later
-set and prints the `--source` command for the earlier one: offer that to the user.
+windows, so there is no need to look for the right file by hand. It reopens only
+the windows the crash took. Each one is offered until a save or a restore has seen
+claude running in it, for up to 7 days; closing it after that is the user's choice,
+so it stays closed. `restore` records the windows it opened straight away, so another
+crash before the next save does not lose them. After two crashes with no restore in
+between, it uses the later set and prints the `--source` command for the earlier one:
+offer that to the user.
 
-`restore` then watches the windows it opened for up to a minute and lists any
-stopped at a question, usually "Resume from summary?". Tell the user which ones;
-don't answer for them.
+`restore` then watches the windows it opened for up to a minute. It lists any
+stopped at a question, usually "Resume from summary?" (tell the user which ones;
+don't answer for them), and any where claude has **not started**: fix what the
+window shows, for example a broken PATH, and run the same restore again.
 
 Launch flags survive: a window started with `--dangerously-skip-permissions` or
 `--permission-mode <mode>` is reopened with it. A window with no recorded flag
@@ -148,7 +151,7 @@ This matters because the failure that loses your work is a restore that only
 half-succeeds followed by an automatic save that overwrites the good snapshot
 with the smaller one. `save --replace` opts out when you really do want a clean
 slate. Every snapshot is also copied to `~/.claude/session-restore.d/` (last 30,
-plus any from before a crash that still wait for a restore), so `list --history`
+plus any with windows still to restore after a crash), so `list --history`
 and `restore --source <n>` can go back.
 
 **It never fails silently.** If a window cannot be identified, positioned or
