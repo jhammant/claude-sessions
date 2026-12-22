@@ -7,11 +7,12 @@ so nothing needs "saving". What is lost on restart is the WINDOW LAYOUT: which
 directories were open, which conversation each one was on, and where each window
 sat on screen. This records that, and replays it.
 
-    claude-sessions save                 snapshot the open windows (merges, never shrinks)
-    claude-sessions save --replace       snapshot exactly what is open right now
+    claude-sessions save                 snapshot exactly what is open right now
+    claude-sessions save --merge         also keep windows from earlier snapshots (never shrinks)
     claude-sessions list                 show the snapshot
     claude-sessions list --history       show previous snapshots
-    claude-sessions restore              reopen what is missing, in its saved position
+    claude-sessions restore              reopen what was open at the snapshot and is missing, in its saved position
+    claude-sessions restore --include-closed   also reopen windows closed before the snapshot
     claude-sessions restore --dry-run    print what it would do
     claude-sessions restore --layout grid
     claude-sessions arrange grid         retile the windows that are open now
@@ -408,6 +409,9 @@ def history():
 # ---------------------------------------------------------------- commands
 
 def cmd_save(args):
+    # 13 Nov 2026 (Jon): a manual save records only what is open now. --merge keeps earlier windows too;
+    # the launchd auto-save passes it, so a save during shutdown can't shrink a good snapshot.
+    merge = bool(getattr(args, "merge", False)) and not args.replace
     wins = match_sessions(discover())
     if not wins and not args.replace:
         print("no running claude windows — leaving the existing snapshot alone")
@@ -432,7 +436,7 @@ def cmd_save(args):
         })
 
     kept = 0
-    if not args.replace:
+    if merge:
         prev = load()
         have = {r["session"] for r in rows if r["session"]}
         cutoff = now - args.keep_hours * 3600
@@ -787,20 +791,32 @@ def cmd_restore(args):
     archived = [r for r in rows if r.get("archived")]
     if archived and not args.include_archived:
         rows = [r for r in rows if not r.get("archived")]
+    # 20 Nov 2026 (Jon): after a crash this reopened 46 windows when 20 had been open. The auto-save merges, so
+    # the snapshot also remembers windows closed days ago (live: False). Those stay closed unless asked for.
+    # Rows from before `live` existed have no flag and still count as open.
+    closed = [] if args.include_closed else [r for r in rows if r.get("live") is False]
+    if closed:
+        rows = [r for r in rows if r.get("live") is not False]
 
     running = {(w["cwd"], w.get("session")) for w in match_sessions(discover())}
     skipped = [r for r in rows if (r["cwd"], r["session"]) in running]
     if not args.force:
         rows = [r for r in rows if (r["cwd"], r["session"]) not in running]
 
+    left_closed = ("%d window(s) you had already closed before the snapshot left closed"
+                   " (--include-closed reopens them)" % len(closed)) if closed else ""
     if not rows:
-        print("nothing to reopen — all %d window(s) in the snapshot are already open%s"
+        print("nothing to reopen — all %d window(s) open at the snapshot are already open%s"
               % (len(skipped),
                  " (%d archived, --include-archived to reopen those)" % len(archived)
                  if archived else ""))
+        if left_closed:
+            print("(%s)" % left_closed)
         return 0
     if archived and not args.include_archived:
         print("(%d archived window(s) left closed — see `claude-sessions page`)" % len(archived))
+    if left_closed:
+        print("(%s)" % left_closed)
 
     rects = layout_rects(rows, args.layout, cols=args.cols, rect=resolve_rect(args))
 
@@ -1507,7 +1523,7 @@ PLIST_TMPL = '''<?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>
   <key>Label</key><string>dev.claudesessions.snapshot</string>
   <key>ProgramArguments</key>
-  <array><string>%s</string><string>save</string></array>
+  <array><string>%s</string><string>save</string><string>--merge</string></array>
   <key>StartInterval</key><integer>%d</integer>
   <key>RunAtLoad</key><false/>
   <key>StandardErrorPath</key><string>/tmp/claude-sessions.err</string>
@@ -1526,7 +1542,7 @@ def cmd_install_auto(args):
         print("launchctl load failed: %s" % err.strip())
         return 1
     print("auto-save installed: every %ds -> %s" % (args.seconds, STATE))
-    print("  it merges, so a window that fails to reopen is not forgotten")
+    print("  it runs `save --merge`, so a window that fails to reopen is not forgotten")
     return 0
 
 
@@ -1601,8 +1617,10 @@ def main():
     sub = p.add_subparsers(dest="cmd")
 
     s = sub.add_parser("save", help="snapshot the open windows")
+    s.add_argument("--merge", action="store_true",
+                   help="also keep windows from earlier snapshots that are no longer open (the auto-save uses this)")
     s.add_argument("--replace", action="store_true",
-                   help="record only what is open now, forgetting everything else")
+                   help="record only what is open now (the default), even if nothing is open")
     s.add_argument("--keep-hours", type=int, default=DEFAULT_KEEP_HOURS,
                    help="how long to remember a window that is no longer open (default %d)" % DEFAULT_KEEP_HOURS)
     s.set_defaults(fn=cmd_save)
@@ -1624,6 +1642,8 @@ def main():
     s.add_argument("--source", help="snapshot file, or an index from `list --history`")
     s.add_argument("--include-archived", action="store_true",
                    help="also reopen conversations you archived")
+    s.add_argument("--include-closed", action="store_true",
+                   help="also reopen windows that were already closed when the snapshot was taken")
     s.set_defaults(fn=cmd_restore)
 
     s = sub.add_parser("arrange", help="retile the windows that are open now")

@@ -38,9 +38,10 @@ flowchart LR
 ## Use
 
 ```bash
-claude-sessions save              # snapshot the open windows
+claude-sessions save              # snapshot exactly the windows open now (--merge keeps older ones)
 claude-sessions list              # show it, with a title per session
-claude-sessions restore           # reopen what's missing, where it used to sit
+claude-sessions restore           # reopen what was open and is missing, where it used to sit
+                                  # (windows you'd already closed stay closed; --include-closed for those)
 claude-sessions restore --dry-run # print the commands, open nothing
 claude-sessions doctor            # show exactly what it can and cannot see
 
@@ -263,11 +264,13 @@ helper `claude` children a window forks.
 
 ## Two things it won't do to you
 
-**It never shrinks the snapshot.** `save` merges: a window that's no longer
-running is remembered (for `--keep-hours`, default 72) rather than deleted. The
-failure that actually loses your work is a restore that half-succeeds followed
-by an automatic save overwriting the good snapshot with the smaller one.
-`save --replace` opts out. Every snapshot is also copied to
+**The automatic save never shrinks the snapshot.** The launchd auto-save runs
+`save --merge`: a window that's no longer running is remembered (for
+`--keep-hours`, default 72) rather than deleted. The failure that actually loses
+your work is a restore that half-succeeds followed by an automatic save
+overwriting the good snapshot with the smaller one. A save you run yourself
+records exactly what is open now (since 13 Nov 2026); add `--merge` to keep the
+older windows too. Every snapshot is also copied to
 `~/.claude/session-restore.d/` (last 30) — `list --history` and
 `restore --source <n>` go back.
 

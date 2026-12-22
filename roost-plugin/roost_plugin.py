@@ -131,7 +131,7 @@ def reopen_items():
         items.append({"title": f"{os.path.basename(row['cwd'].rstrip('/'))} — {name}"[:80],
                       "tooltip": f"{row['cwd']} · last open {ago(row.get('last_seen'))}",
                       "run": cs("find", row["session"], "--go")})
-    items.append({"title": f"Reopen all {len(everything)}…", "run": cs("restore"),
+    items.append({"title": f"Reopen all {len(everything)}…", "run": cs("restore", "--include-closed"),
                   "confirm": f"Reopen {len(everything)} Claude Code windows, each where it last sat?"})
     return items
 

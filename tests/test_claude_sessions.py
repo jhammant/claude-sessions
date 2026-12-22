@@ -57,6 +57,84 @@ class BuildCmdTest(unittest.TestCase):
                          "cd '/w/my api' && claude --resume " + SID)
 
 
+class SaveDefaultTest(unittest.TestCase):
+    """13 Nov 2026: a plain save records only what is open; --merge (the auto-save) keeps older windows."""
+    WINDOW = {'pid': 1, 'ppid': 0, 'tty': '/dev/ttys001', 'start': 0, 'cwd': '/w/api',
+              'cmd': 'claude', 'resumed': None, 'flags': [], 'session': SID, 'match': 'resume'}
+    OLD = {'cwd': '/w/old', 'session': '11111111-2222-3333-4444-555555555555', 'last_seen': 10 ** 12}
+
+    def _save(self, **kw):
+        args = type('A', (), dict({'replace': False, 'merge': False, 'keep_hours': 72}, **kw))()
+        with patch.object(cs, 'match_sessions', return_value=[dict(self.WINDOW)]), \
+                patch.object(cs, 'discover', return_value=[]), \
+                patch.object(cs, 'geometry', return_value={}), \
+                patch.object(cs, 'load', return_value={'saved': [dict(self.OLD)]}) as load, \
+                patch.object(cs.os.path, 'exists', return_value=True), \
+                patch.object(cs, 'title', return_value=''), \
+                patch.object(cs, 'write_snapshot') as write, \
+                patch('builtins.print'):
+            cs.cmd_save(args)
+        return write.call_args[0][0], load
+
+    def test_plain_save_keeps_only_open_windows(self):
+        saved, load = self._save()
+        self.assertEqual([r['session'] for r in saved], [SID])
+        load.assert_not_called()
+
+    def test_merge_keeps_earlier_windows(self):
+        saved, _ = self._save(merge=True)
+        self.assertEqual(len(saved), 2)
+        self.assertFalse(saved[1]['live'])
+
+    def test_auto_save_plist_merges(self):
+        self.assertIn('<string>save</string><string>--merge</string>', cs.PLIST_TMPL)
+
+
+class RestoreClosedTest(unittest.TestCase):
+    """20 Nov 2026: after a crash, restore reopened 46 windows when 20 had been open.
+
+    The merged auto-save also remembers windows closed days ago (live: False); restore must leave those closed.
+    """
+    OPEN = {'cwd': '/w/open', 'session': SID, 'flags': [], 'live': True}
+    CLOSED = {'cwd': '/w/closed', 'session': '22222222-2222-4222-8222-222222222222', 'flags': [], 'live': False}
+    LEGACY = {'cwd': '/w/legacy', 'session': '33333333-3333-4333-8333-333333333333', 'flags': []}
+
+    def _dry_run(self, rows, **kw):
+        args = type('A', (), dict({'source': None, 'include_archived': False, 'include_closed': False,
+                                   'force': False, 'dry_run': True, 'layout': 'none', 'cols': None}, **kw))()
+        with patch.object(cs, 'load', return_value={'saved': [dict(r) for r in rows]}), \
+                patch.object(cs, 'match_sessions', return_value=[]), \
+                patch.object(cs, 'discover', return_value=[]), \
+                patch.object(cs, 'resolve_rect', return_value=None), \
+                patch.object(cs, 'layout_rects', side_effect=lambda rows, *a, **k: [None] * len(rows)), \
+                patch('builtins.print') as out:
+            cs.cmd_restore(args)
+        return '\n'.join(' '.join(str(a) for a in c.args) for c in out.call_args_list)
+
+    def test_leaves_windows_closed_before_the_snapshot_closed(self):
+        # Arrange / Act
+        printed = self._dry_run([self.OPEN, self.CLOSED])
+        # Assert
+        self.assertIn(self.OPEN['session'], printed)
+        self.assertNotIn(self.CLOSED['session'], printed)
+        self.assertIn('would reopen 1 window', printed)
+        self.assertIn('1 window(s) you had already closed', printed)
+
+    def test_include_closed_reopens_them_too(self):
+        printed = self._dry_run([self.OPEN, self.CLOSED], include_closed=True)
+        self.assertIn(self.CLOSED['session'], printed)
+        self.assertIn('would reopen 2 window', printed)
+
+    def test_snapshot_without_live_flags_reopens_everything(self):
+        printed = self._dry_run([self.LEGACY])
+        self.assertIn(self.LEGACY['session'], printed)
+
+    def test_nothing_open_to_reopen_says_how_to_get_the_closed_ones(self):
+        printed = self._dry_run([self.CLOSED])
+        self.assertNotIn('would reopen', printed)
+        self.assertIn('--include-closed', printed)
+
+
 class SaveTest(unittest.TestCase):
     def test_save_records_each_windows_flags(self):
         window = {'pid': 1, 'ppid': 0, 'tty': '/dev/ttys001', 'start': 0, 'cwd': '/w/api',

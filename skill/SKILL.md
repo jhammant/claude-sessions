@@ -47,6 +47,12 @@ first user message so the list reads as something human.
 open, so running it twice does not give you duplicates. Each window comes back
 at its saved position unless you ask for a different `--layout`.
 
+`restore` brings back only what was **open when the snapshot was taken**. The
+snapshot also remembers windows you closed earlier (marked `live: false`, kept
+for `--keep-hours`); they stay closed, so a crash brings back your 20 windows,
+not every window from the last three days. `--include-closed` reopens those too,
+and `find <name> --go` reopens a single one.
+
 Launch flags survive: a window started with `--dangerously-skip-permissions` or
 `--permission-mode <mode>` is reopened with it. A window with no recorded flag
 gets `CLAUDE_SESSIONS_CLAUDE_ARGS` (e.g. `--dangerously-skip-permissions`) if that
@@ -121,8 +127,9 @@ conversations you had.
 
 ## Two things it will not do to you
 
-**It never shrinks the snapshot.** `save` merges: a window that is no longer
-running is *remembered* (for `--keep-hours`, default 72) rather than deleted.
+**It never shrinks the snapshot.** The auto-save runs `save --merge`: a window
+that is no longer running is *remembered* (for `--keep-hours`, default 72) rather
+than deleted, but marked closed, so plain `restore` leaves it alone.
 This matters because the failure that loses your work is a restore that only
 half-succeeds followed by an automatic save that overwrites the good snapshot
 with the smaller one. `save --replace` opts out when you really do want a clean
